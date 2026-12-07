@@ -1,7 +1,7 @@
 # cancho-jpeg, as a product
 
-Decisions only. **Status: a draft for the board** (2026-12-07). The brief is cancho-forge `docs/always-on.md` section 7.1,
-which the board accepted (decision D2); the intents' order below is proposed.
+Decisions only. **Status: confirmed by the board** (2026-12-07). The brief is cancho-forge `docs/always-on.md` section 7.1,
+which the board accepted (decision D2).
 
 ## What it is for
 
@@ -25,7 +25,7 @@ it could read a picture's pixels on the board, without Linux.
 - **No claim beyond the families measured:** "decodes JPEG" is said only of the families in the table of
   `features/baseline-decoder/in/brief.md` that pass.
 
-## Intents, in the board's order *(proposed)*
+## Intents, in the board's order (confirmed 2026-12-07)
 
 1. **The baseline decoder** (`features/baseline-decoder`), milestone by milestone as its brief cuts it.
 2. **The camera's frames:** the decoder used by cancho-os on a UVC MJPEG frame. The work there is cancho-os's, so it is a
