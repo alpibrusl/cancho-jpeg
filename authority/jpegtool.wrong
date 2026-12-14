@@ -1,0 +1,4 @@
+# A ceiling without the heap, which the tool uses: tests/authority_check.py must refuse it (CI runs it to show that).
+args
+io_read
+io_write

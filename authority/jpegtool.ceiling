@@ -1,0 +1,5 @@
+# tools/jpegtool.cho: standard input, the command line, the console, the heap. src/jpeg.cho itself performs nothing.
+args
+heap
+io_read
+io_write

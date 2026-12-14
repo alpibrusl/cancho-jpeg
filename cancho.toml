@@ -1,0 +1,10 @@
+[package]
+name = "cancho-jpeg"
+cancho = "431f76288e9bbcfa361f608e1355b55b2de25523"   # the compiler these sources were written for
+
+# The decoder behind a pipe, for the judge (tests/judge.py), held to authority/jpegtool.ceiling.
+[[bin]]
+name = "jpegtool"
+sources = ["src/jpeg", "tools/jpegtool"]
+std = true
+out = "build/jpegtool"
