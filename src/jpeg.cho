@@ -1,0 +1,1187 @@
+edition 12;
+
+module jpeg;
+
+// jpeg.cho -- a baseline sequential JPEG (SOF0) turned into pixels. Pure: it is given the picture's bytes and the
+// memory to work in, and holds no capability. Nothing here traps on any bytes: every index is judged before it is
+// used, and what is not a picture this decoder takes is refused with a number, which `tag` names.
+//
+//     open(pic, n, st)                    reads the picture's segments up to its scan; 0, or a refusal
+//     pixels(pic, n, st, planes, out)     decodes the scan: `out` gets width x height x channels bytes, rows from the
+//                                         top, grey (1 channel) or R G B (3); 0, or a refusal
+//     coefficients(pic, n, st, out)       the scan's coefficients as they were coded, 64 a block in natural order,
+//                                         blocks in the scan's order, not multiplied by their table; 0, or a refusal
+//
+// `st` is state_size() ints, the caller's; `open` fills it, and width, height, channels, plane_bytes, pixel_bytes and
+// blocks answer from it. `planes` is plane_bytes(st) bytes of working memory.
+//
+// What it takes: 8-bit samples, one scan with every component; one component (grey), or three (Y, Cb, Cr) with the
+// colour at 4:4:4, 4:2:2 (2x1) or 4:2:0 (2x2); restart intervals; a picture with no DHT segment (a UVC camera's MJPEG)
+// is read with the tables of the standard's annex K. The method is libjpeg's default, so that a second decoder can be
+// held to the same bytes: its accurate integer inverse DCT (jidctint.c: 13 bits of constant, 2 more after the first
+// pass), its "fancy" triangle upsampling of the colour where the colour is more than 2 samples wide and plain
+// repetition where it is not, and its 16-bit fixed-point YCbCr to RGB (jdcolor.c). A sample out of range after the
+// inverse DCT is cut to 0..255.
+
+pub fn state_size() -> [] int {
+    return 4608;
+}
+
+// The refusals. `tag` gives each its word.
+pub fn truncated() -> [] int {
+    return 0 - 1;
+}
+
+pub fn not_jpeg() -> [] int {
+    return 0 - 2;
+}
+
+pub fn bad_marker() -> [] int {
+    return 0 - 3;
+}
+
+pub fn bad_segment() -> [] int {
+    return 0 - 4;
+}
+
+pub fn bad_dqt() -> [] int {
+    return 0 - 5;
+}
+
+pub fn bad_sof() -> [] int {
+    return 0 - 6;
+}
+
+pub fn bad_sampling() -> [] int {
+    return 0 - 7;
+}
+
+pub fn bad_dht() -> [] int {
+    return 0 - 8;
+}
+
+pub fn bad_sos() -> [] int {
+    return 0 - 9;
+}
+
+pub fn bad_dri() -> [] int {
+    return 0 - 10;
+}
+
+pub fn no_table() -> [] int {
+    return 0 - 11;
+}
+
+pub fn bad_code() -> [] int {
+    return 0 - 12;
+}
+
+pub fn bad_coefficient() -> [] int {
+    return 0 - 13;
+}
+
+pub fn data_short() -> [] int {
+    return 0 - 14;
+}
+
+pub fn bad_restart() -> [] int {
+    return 0 - 15;
+}
+
+pub fn no_eoi() -> [] int {
+    return 0 - 16;
+}
+
+pub fn no_room() -> [] int {
+    return 0 - 17;
+}
+
+pub fn not_open() -> [] int {
+    return 0 - 18;
+}
+
+pub fn more_scans() -> [] int {
+    return 0 - 19;
+}
+
+pub fn bad_colour() -> [] int {
+    return 0 - 20;
+}
+
+pub fn tag(code: int) -> [] &static [byte] {
+    if code == 0 {
+        return "ok";
+    }
+    if code == truncated() {
+        return "truncated";
+    }
+    if code == not_jpeg() {
+        return "not-jpeg";
+    }
+    if code == bad_marker() {
+        return "marker";
+    }
+    if code == bad_segment() {
+        return "segment";
+    }
+    if code == bad_dqt() {
+        return "dqt";
+    }
+    if code == bad_sof() {
+        return "sof";
+    }
+    if code == bad_sampling() {
+        return "sampling";
+    }
+    if code == bad_dht() {
+        return "dht";
+    }
+    if code == bad_sos() {
+        return "sos";
+    }
+    if code == bad_dri() {
+        return "dri";
+    }
+    if code == no_table() {
+        return "no-table";
+    }
+    if code == bad_code() {
+        return "code";
+    }
+    if code == bad_coefficient() {
+        return "coefficient";
+    }
+    if code == data_short() {
+        return "data";
+    }
+    if code == bad_restart() {
+        return "restart";
+    }
+    if code == no_eoi() {
+        return "no-eoi";
+    }
+    if code == no_room() {
+        return "room";
+    }
+    if code == not_open() {
+        return "not-open";
+    }
+    if code == more_scans() {
+        return "scans";
+    }
+    if code == bad_colour() {
+        return "colour";
+    }
+    return "unknown";
+}
+
+// ---- the state ------------------------------------------------------------------------------------------------
+// 0 width, 1 height, 2 components, 3 the most horizontal factor, 4 the most vertical, 5 the restart interval,
+// 6 where the scan's data begin, 7 MCUs a row, 8 rows of MCUs, 9 a JFIF segment was seen, 10 opened (the mark),
+// 11 the picture's length, 12..15 a quantization table is there, 16..19 a Huffman table is there (class * 2 + id),
+// 20 the next byte, 21 the bits held, 22 how many, 23 the marker met (256: the end of the bytes), 24 bits made up,
+// 32 + 10 c: component c's id, h, v, quantization table, DC table, AC table, plane's offset, plane's width, plane's
+// rows, DC prediction. 64 + 64 t: quantization table t in natural order. 320: the zigzag. 384: a block. 448: the
+// inverse DCT's workspace. 512 + 1024 t: Huffman table t: 17 most codes by length, 17 first values, 17 least codes,
+// 256 values, 512 answers by the next 9 bits (length * 256 + value, 0 when the code is longer).
+
+fn mark() -> [] int {
+    return 74806571;
+}
+
+fn component(c: int) -> [] int {
+    return 32 + c * 10;
+}
+
+fn huffman(t: int) -> [] int {
+    return 512 + t * 1024;
+}
+
+pub fn width[&s](st: &s [int]) -> [] int {
+    if len(st) < state_size() || st[10] != mark() {
+        return 0;
+    }
+    return st[0];
+}
+
+pub fn height[&s](st: &s [int]) -> [] int {
+    if len(st) < state_size() || st[10] != mark() {
+        return 0;
+    }
+    return st[1];
+}
+
+// 1 (grey) or 3 (R, G, B).
+pub fn channels[&s](st: &s [int]) -> [] int {
+    if len(st) < state_size() || st[10] != mark() {
+        return 0;
+    }
+    return st[2];
+}
+
+// The working memory `pixels` asks for, in bytes.
+pub fn plane_bytes[&s](st: &s [int]) -> [] int {
+    if len(st) < state_size() || st[10] != mark() {
+        return 0;
+    }
+    var total = 0;
+    var c = 0;
+    while c < st[2] {
+        total = total + st[component(c) + 7] * st[component(c) + 8];
+        c = c + 1;
+    }
+    return total;
+}
+
+pub fn pixel_bytes[&s](st: &s [int]) -> [] int {
+    if len(st) < state_size() || st[10] != mark() {
+        return 0;
+    }
+    return st[0] * st[1] * st[2];
+}
+
+// How many blocks the scan holds: `coefficients` writes 64 ints for each.
+pub fn blocks[&s](st: &s [int]) -> [] int {
+    if len(st) < state_size() || st[10] != mark() {
+        return 0;
+    }
+    var each = 0;
+    var c = 0;
+    while c < st[2] {
+        each = each + st[component(c) + 1] * st[component(c) + 2];
+        c = c + 1;
+    }
+    return st[7] * st[8] * each;
+}
+
+// ---- the tables of the standard ---------------------------------------------------------------------------------
+
+fn hex_digit(c: int) -> [] int {
+    if c >= '0' && c <= '9' {
+        return c - '0';
+    }
+    return c - 'A' + 10;
+}
+
+fn hex_at[&t](text: &t [byte], i: int) -> [] int {
+    return hex_digit(int_of(text[i * 2])) * 16 + hex_digit(int_of(text[i * 2 + 1]));
+}
+
+// The place in a block of the k-th coefficient of the zigzag, two digits each.
+fn zigzag_text() -> [] &static [byte] {
+    return "00010816090203101724322518110405121926334048413427201306071421283542495657504336292215233037445158595245383139465360615447556263";
+}
+
+// Annex K.3's tables, as a DHT segment holds one: 16 counts, then the values.
+fn dc_luminance() -> [] &static [byte] {
+    return "00010501010101010100000000000000000102030405060708090A0B";
+}
+
+fn dc_chrominance() -> [] &static [byte] {
+    return "00030101010101010101010000000000000102030405060708090A0B";
+}
+
+fn ac_luminance() -> [] &static [byte] {
+    return "0002010303020403050504040000017D01020300041105122131410613516107227114328191A1082342B1C11552D1F02433627282090A161718191A25262728292A3435363738393A434445464748494A535455565758595A636465666768696A737475767778797A838485868788898A92939495969798999AA2A3A4A5A6A7A8A9AAB2B3B4B5B6B7B8B9BAC2C3C4C5C6C7C8C9CAD2D3D4D5D6D7D8D9DAE1E2E3E4E5E6E7E8E9EAF1F2F3F4F5F6F7F8F9FA";
+}
+
+fn ac_chrominance() -> [] &static [byte] {
+    return "00020102040403040705040400010277000102031104052131061241510761711322328108144291A1B1C109233352F0156272D10A162434E125F11718191A262728292A35363738393A434445464748494A535455565758595A636465666768696A737475767778797A82838485868788898A92939495969798999AA2A3A4A5A6A7A8A9AAB2B3B4B5B6B7B8B9BAC2C3C4C5C6C7C8C9CAD2D3D4D5D6D7D8D9DAE2E3E4E5E6E7E8E9EAF2F3F4F5F6F7F8F9FA";
+}
+
+// Table t from its 16 counts (in the workspace, 448..464) and its values (already in place): the codes of each
+// length, and the answers by 9 bits. 0, or bad_dht() when the counts are not a code.
+fn build[&s](st: &!s [int], t: int) -> [] int {
+    let base = huffman(t);
+    var code = 0;
+    var first = 0;
+    var length = 1;
+    var i = 0;
+    while i < 512 {
+        st[base + 307 + i] = 0;
+        i = i + 1;
+    }
+    st[base] = 0 - 1;
+    st[base + 17] = 0;
+    st[base + 34] = 0;
+    while length <= 16 {
+        let count = st[448 + length - 1];
+        st[base + 17 + length] = first;
+        st[base + 34 + length] = code;
+        if count == 0 {
+            st[base + length] = 0 - 1;
+        } else {
+            if code + count > 1 << length {
+                return bad_dht();
+            }
+            st[base + length] = code + count - 1;
+            if length <= 9 {
+                var k = 0;
+                while k < count {
+                    let value = st[base + 51 + first + k];
+                    var from = code + k << 9 - length;
+                    let to = from + (1 << 9 - length);
+                    while from < to {
+                        st[base + 307 + from] = length * 256 + value;
+                        from = from + 1;
+                    }
+                    k = k + 1;
+                }
+            }
+        }
+        first = first + count;
+        code = code + count << 1;
+        length = length + 1;
+    }
+    st[16 + t] = 1;
+    return 0;
+}
+
+// Table t as annex K gives it.
+fn standard[&s](st: &!s [int], t: int) -> [] int {
+    var text = dc_luminance();
+    if t == 1 {
+        text = dc_chrominance();
+    } else if t == 2 {
+        text = ac_luminance();
+    } else if t == 3 {
+        text = ac_chrominance();
+    }
+    var i = 0;
+    while i < 16 {
+        st[448 + i] = hex_at(text, i);
+        i = i + 1;
+    }
+    let values = len(text) / 2 - 16;
+    i = 0;
+    while i < values {
+        st[huffman(t) + 51 + i] = hex_at(text, 16 + i);
+        i = i + 1;
+    }
+    return build(st, t);
+}
+
+// ---- the segments ---------------------------------------------------------------------------------------------
+
+fn two[&p](pic: &p [byte], at: int) -> [] int {
+    return int_of(pic[at]) * 256 + int_of(pic[at + 1]);
+}
+
+// The segment whose FF is at `at` (fill bytes, FF before the FF, are passed over): its marker into into[0], where its
+// contents begin into into[1], their length into into[2] (0 for a marker that stands alone: SOI, EOI, RSTn). The
+// answer is where the next begins, or a refusal. After SOS the scan's data follow, which `after_scan` passes over.
+pub fn segment[&p, &o](pic: &p [byte], n: int, at: int, into: &!o [int]) -> [] int {
+    if len(into) < 3 || n > len(pic) || at < 0 {
+        return no_room();
+    }
+    var i = at;
+    if i + 2 > n {
+        return truncated();
+    }
+    if int_of(pic[i]) != 255 {
+        return bad_segment();
+    }
+    while i + 1 < n && int_of(pic[i + 1]) == 255 {
+        i = i + 1;
+    }
+    if i + 2 > n {
+        return truncated();
+    }
+    let marker = int_of(pic[i + 1]);
+    if marker == 0 {
+        return bad_segment();
+    }
+    into[0] = marker;
+    into[1] = i + 2;
+    into[2] = 0;
+    if marker == 216 || marker == 217 || marker >= 208 && marker <= 215 || marker == 1 {
+        return i + 2;
+    }
+    if i + 4 > n {
+        return truncated();
+    }
+    let length = two(pic, i + 2);
+    if length < 2 {
+        return bad_segment();
+    }
+    if i + 2 + length > n {
+        return truncated();
+    }
+    into[1] = i + 4;
+    into[2] = length - 2;
+    return i + 2 + length;
+}
+
+// From inside a scan's data at `at`, where the next marker that is not a restart begins (its FF), or n when none.
+pub fn after_scan[&p](pic: &p [byte], n: int, at: int) -> [] int {
+    if n > len(pic) || at < 0 {
+        return n;
+    }
+    var i = at;
+    while i + 1 < n {
+        if int_of(pic[i]) == 255 {
+            let next = int_of(pic[i + 1]);
+            if next != 0 && next != 255 && (next < 208 || next > 215) {
+                return i;
+            }
+        }
+        i = i + 1;
+    }
+    return n;
+}
+
+fn read_dqt[&p, &s](pic: &p [byte], at: int, length: int, st: &!s [int]) -> [] int {
+    var i = at;
+    let end = at + length;
+    while i < end {
+        let head = int_of(pic[i]);
+        let t = head & 15;
+        if head >> 4 != 0 || t > 3 || i + 65 > end {
+            return bad_dqt();
+        }
+        var k = 0;
+        while k < 64 {
+            st[64 + t * 64 + st[320 + k]] = int_of(pic[i + 1 + k]);
+            k = k + 1;
+        }
+        st[12 + t] = 1;
+        i = i + 65;
+    }
+    return 0;
+}
+
+fn read_dht[&p, &s](pic: &p [byte], at: int, length: int, st: &!s [int]) -> [] int {
+    var i = at;
+    let end = at + length;
+    while i < end {
+        let head = int_of(pic[i]);
+        let kind = head >> 4;
+        let id = head & 15;
+        if kind > 1 || id > 1 || i + 17 > end {
+            return bad_dht();
+        }
+        let t = kind * 2 + id;
+        var total = 0;
+        var k = 0;
+        while k < 16 {
+            st[448 + k] = int_of(pic[i + 1 + k]);
+            total = total + st[448 + k];
+            k = k + 1;
+        }
+        if total > 256 || i + 17 + total > end {
+            return bad_dht();
+        }
+        k = 0;
+        while k < total {
+            let value = int_of(pic[i + 17 + k]);
+            if kind == 0 && value > 15 {
+                return bad_dht();
+            }
+            st[huffman(t) + 51 + k] = value;
+            k = k + 1;
+        }
+        let built = build(st, t);
+        if built != 0 {
+            return built;
+        }
+        i = i + 17 + total;
+    }
+    return 0;
+}
+
+fn read_sof[&p, &s](pic: &p [byte], at: int, length: int, st: &!s [int]) -> [] int {
+    if st[2] != 0 {
+        return more_scans();
+    }
+    if length < 6 {
+        return bad_sof();
+    }
+    let count = int_of(pic[at + 5]);
+    if int_of(pic[at]) != 8 || count != 1 && count != 3 || length != 6 + count * 3 {
+        return bad_sof();
+    }
+    let high = two(pic, at + 1);
+    let wide = two(pic, at + 3);
+    if high == 0 || wide == 0 {
+        return bad_sof();
+    }
+    var c = 0;
+    while c < count {
+        let base = component(c);
+        let factors = int_of(pic[at + 7 + c * 3]);
+        let h = factors >> 4;
+        let v = factors & 15;
+        let t = int_of(pic[at + 8 + c * 3]);
+        if h < 1 || h > 4 || v < 1 || v > 4 || t > 3 {
+            return bad_sof();
+        }
+        st[base] = int_of(pic[at + 6 + c * 3]);
+        st[base + 1] = h;
+        st[base + 2] = v;
+        st[base + 3] = t;
+        c = c + 1;
+    }
+    st[0] = wide;
+    st[1] = high;
+    st[2] = count;
+    return 0;
+}
+
+fn read_sos[&p, &s](pic: &p [byte], at: int, length: int, st: &!s [int]) -> [] int {
+    if st[2] == 0 {
+        return bad_sos();
+    }
+    if length < 1 {
+        return bad_sos();
+    }
+    let count = int_of(pic[at]);
+    if count < 1 || count > 4 || length != 4 + count * 2 {
+        return bad_sos();
+    }
+    if count != st[2] {
+        return more_scans();
+    }
+    var c = 0;
+    while c < count {
+        let base = component(c);
+        let tables = int_of(pic[at + 2 + c * 2]);
+        if int_of(pic[at + 1 + c * 2]) != st[base] {
+            return bad_sos();
+        }
+        if tables >> 4 > 1 || tables & 15 > 1 {
+            return bad_sos();
+        }
+        st[base + 4] = tables >> 4;
+        st[base + 5] = 2 + (tables & 15);
+        c = c + 1;
+    }
+    return 0;
+}
+
+// The frame's shape, once the scan is known: which samplings are taken, the planes, the tables every component names.
+fn shape[&s](st: &!s [int]) -> [] int {
+    let count = st[2];
+    if count == 1 {
+        st[component(0) + 1] = 1;
+        st[component(0) + 2] = 1;
+    } else {
+        let h = st[component(0) + 1];
+        let v = st[component(0) + 2];
+        if !(h == 1 && v == 1 || h == 2 && v == 1 || h == 2 && v == 2) {
+            return bad_sampling();
+        }
+        if st[component(1) + 1] != 1 || st[component(1) + 2] != 1 || st[component(2) + 1] != 1 || st[component(2) + 2] != 1 {
+            return bad_sampling();
+        }
+        if st[9] == 0 && st[component(0)] == 'R' && st[component(1)] == 'G' && st[component(2)] == 'B' {
+            return bad_colour();
+        }
+    }
+    st[3] = st[component(0) + 1];
+    st[4] = st[component(0) + 2];
+    st[7] = (st[0] + 8 * st[3] - 1) / (8 * st[3]);
+    st[8] = (st[1] + 8 * st[4] - 1) / (8 * st[4]);
+    var offset = 0;
+    var c = 0;
+    while c < count {
+        let base = component(c);
+        if st[12 + st[base + 3]] == 0 {
+            return no_table();
+        }
+        if st[16 + st[base + 4]] == 0 {
+            let made = standard(st, st[base + 4]);
+            if made != 0 {
+                return made;
+            }
+        }
+        if st[16 + st[base + 5]] == 0 {
+            let made = standard(st, st[base + 5]);
+            if made != 0 {
+                return made;
+            }
+        }
+        st[base + 6] = offset;
+        st[base + 7] = st[7] * st[base + 1] * 8;
+        st[base + 8] = st[8] * st[base + 2] * 8;
+        offset = offset + st[base + 7] * st[base + 8];
+        c = c + 1;
+    }
+    return 0;
+}
+
+// Reads the picture `pic` of `n` bytes up to its scan and fills `st`. 0, or a refusal; `st` is then not opened.
+pub fn open[&p, &s](pic: &p [byte], n: int, st: &!s [int]) -> [] int {
+    if len(st) < state_size() {
+        return no_room();
+    }
+    var i = 0;
+    while i < 512 {
+        st[i] = 0;
+        i = i + 1;
+    }
+    if n < 0 || n > len(pic) {
+        return no_room();
+    }
+    if n < 2 {
+        return truncated();
+    }
+    if int_of(pic[0]) != 255 || int_of(pic[1]) != 216 {
+        return not_jpeg();
+    }
+    let zigzag = zigzag_text();
+    i = 0;
+    while i < 64 {
+        st[320 + i] = (int_of(zigzag[i * 2]) - '0') * 10 + int_of(zigzag[i * 2 + 1]) - '0';
+        i = i + 1;
+    }
+    st[11] = n;
+    var at = 2;
+    var status = 0;
+    var in_scan = false;
+    while status == 0 && !in_scan {
+        let next = segment(pic, n, at, st[448..451]);
+        if next < 0 {
+            return next;
+        }
+        let marker = st[448];
+        let from = st[449];
+        let length = st[450];
+        if marker >= 224 && marker <= 239 {
+            if marker == 224 && length >= 5 && int_of(pic[from]) == 'J' && int_of(pic[from + 1]) == 'F' && int_of(pic[from + 2]) == 'I' && int_of(pic[from + 3]) == 'F' && int_of(pic[from + 4]) == 0 {
+                st[9] = 1;
+            }
+        } else if marker == 219 {
+            status = read_dqt(pic, from, length, st);
+        } else if marker == 196 {
+            status = read_dht(pic, from, length, st);
+        } else if marker == 192 {
+            status = read_sof(pic, from, length, st);
+        } else if marker == 221 {
+            if length != 2 {
+                status = bad_dri();
+            } else {
+                st[5] = two(pic, from);
+            }
+        } else if marker == 218 {
+            status = read_sos(pic, from, length, st);
+            in_scan = true;
+        } else {
+            status = bad_marker();
+        }
+        at = next;
+    }
+    if status != 0 {
+        return status;
+    }
+    status = shape(st);
+    if status != 0 {
+        return status;
+    }
+    st[6] = at;
+    st[10] = mark();
+    return 0;
+}
+
+// ---- the scan's bits ----------------------------------------------------------------------------------------------
+
+// Takes bytes until more than 48 bits are held. FF 00 is the byte FF; any other FF is a marker, where the bytes stop
+// and zeros are made up in their place (and counted: a scan that used one is short).
+fn fill[&p, &s](pic: &p [byte], st: &!s [int]) -> [] int {
+    let n = st[11];
+    var pos = st[20];
+    var held = st[21];
+    var count = st[22];
+    while count <= 48 {
+        var b = 0;
+        if st[23] != 0 {
+            st[24] = st[24] + 8;
+        } else if pos >= n {
+            st[23] = 256;
+            st[24] = st[24] + 8;
+        } else {
+            b = int_of(pic[pos]);
+            if b != 255 {
+                pos = pos + 1;
+            } else {
+                while pos + 1 < n && int_of(pic[pos + 1]) == 255 {
+                    pos = pos + 1;
+                }
+                if pos + 1 >= n {
+                    st[23] = 256;
+                    b = 0;
+                    st[24] = st[24] + 8;
+                } else if int_of(pic[pos + 1]) == 0 {
+                    pos = pos + 2;
+                } else {
+                    st[23] = int_of(pic[pos + 1]);
+                    b = 0;
+                    st[24] = st[24] + 8;
+                }
+            }
+        }
+        held = held << 8 | b;
+        count = count + 8;
+    }
+    st[20] = pos;
+    st[21] = held;
+    st[22] = count;
+    return 0;
+}
+
+// The next `size` bits (0 to 16) as a number.
+fn bits[&p, &s](pic: &p [byte], st: &!s [int], size: int) -> [] int {
+    if size == 0 {
+        return 0;
+    }
+    if st[22] < size {
+        fill(pic, st);
+    }
+    let left = st[22] - size;
+    let value = st[21] >> left & (1 << size) - 1;
+    st[21] = st[21] & (1 << left) - 1;
+    st[22] = left;
+    return value;
+}
+
+// The next symbol of Huffman table t, or bad_code().
+fn symbol[&p, &s](pic: &p [byte], st: &!s [int], t: int) -> [] int {
+    let base = huffman(t);
+    if st[22] < 16 {
+        fill(pic, st);
+    }
+    let held = st[21];
+    let count = st[22];
+    let quick = st[base + 307 + (held >> count - 9 & 511)];
+    if quick != 0 {
+        let left = count - (quick >> 8);
+        st[21] = held & (1 << left) - 1;
+        st[22] = left;
+        return quick & 255;
+    }
+    var length = 10;
+    while length <= 16 {
+        let code = held >> count - length & (1 << length) - 1;
+        if st[base + length] >= 0 && code <= st[base + length] && code >= st[base + 34 + length] {
+            let left = count - length;
+            st[21] = held & (1 << left) - 1;
+            st[22] = left;
+            return st[base + 51 + st[base + 17 + length] + code - st[base + 34 + length]];
+        }
+        length = length + 1;
+    }
+    return bad_code();
+}
+
+// A coefficient from its `size` bits: the standard's EXTEND.
+fn extend(value: int, size: int) -> [] int {
+    if size == 0 {
+        return 0;
+    }
+    if value < 1 << size - 1 {
+        return value - (1 << size) + 1;
+    }
+    return value;
+}
+
+// One block of component c into st[384..448], natural order, as coded. 0, or a refusal.
+fn block[&p, &s](pic: &p [byte], st: &!s [int], c: int) -> [] int {
+    let base = component(c);
+    var k = 0;
+    while k < 64 {
+        st[384 + k] = 0;
+        k = k + 1;
+    }
+    let size = symbol(pic, st, st[base + 4]);
+    if size < 0 {
+        return size;
+    }
+    if size > 15 {
+        return bad_coefficient();
+    }
+    let dc = st[base + 9] + extend(bits(pic, st, size), size);
+    if dc > 32767 || dc < 0 - 32768 {
+        return bad_coefficient();
+    }
+    st[base + 9] = dc;
+    st[384] = dc;
+    let table = st[base + 5];
+    k = 1;
+    while k < 64 {
+        let pair = symbol(pic, st, table);
+        if pair < 0 {
+            return pair;
+        }
+        let run = pair >> 4;
+        let wide = pair & 15;
+        if wide == 0 {
+            if run == 15 {
+                k = k + 16;
+            } else {
+                k = 64;
+            }
+        } else {
+            k = k + run;
+            if k > 63 {
+                return bad_coefficient();
+            }
+            st[384 + st[320 + k]] = extend(bits(pic, st, wide), wide);
+            k = k + 1;
+        }
+    }
+    return 0;
+}
+
+// Past the bits left of a byte to the marker that follows; its number, or -1 when the bytes end first.
+fn marker_after[&p, &s](pic: &p [byte], st: &!s [int]) -> [] int {
+    let n = st[11];
+    var found = 0 - 1;
+    if st[23] == 256 {
+        found = 0 - 1;
+    } else if st[23] != 0 {
+        found = st[23];
+        st[20] = st[20] + 2;
+    } else {
+        var i = st[20];
+        while found < 0 && i + 1 < n {
+            if int_of(pic[i]) == 255 && int_of(pic[i + 1]) != 0 && int_of(pic[i + 1]) != 255 {
+                found = int_of(pic[i + 1]);
+                st[20] = i + 2;
+            }
+            i = i + 1;
+        }
+    }
+    st[21] = 0;
+    st[22] = 0;
+    st[23] = 0;
+    st[24] = 0;
+    return found;
+}
+
+// ---- the inverse DCT ----------------------------------------------------------------------------------------------
+
+fn sample(x: int) -> [] int {
+    let v = x + 128;
+    if v < 0 {
+        return 0;
+    }
+    if v > 255 {
+        return 255;
+    }
+    return v;
+}
+
+// The block in st[384..448], each coefficient times table q's, to 8 x 8 samples in `planes` at `at`, rows `stride`
+// apart: jidctint.c's jpeg_idct_islow, 13 bits of constant and 2 kept after the columns.
+fn inverse[&s, &l](st: &!s [int], q: int, planes: &!l [byte], at: int, stride: int) -> [] int {
+    var i = 0;
+    while i < 8 {
+        let d0 = st[384 + i] * st[q + i];
+        let d1 = st[392 + i] * st[q + 8 + i];
+        let d2 = st[400 + i] * st[q + 16 + i];
+        let d3 = st[408 + i] * st[q + 24 + i];
+        let d4 = st[416 + i] * st[q + 32 + i];
+        let d5 = st[424 + i] * st[q + 40 + i];
+        let d6 = st[432 + i] * st[q + 48 + i];
+        let d7 = st[440 + i] * st[q + 56 + i];
+        if d1 == 0 && d2 == 0 && d3 == 0 && d4 == 0 && d5 == 0 && d6 == 0 && d7 == 0 {
+            let flat = d0 << 2;
+            st[448 + i] = flat;
+            st[456 + i] = flat;
+            st[464 + i] = flat;
+            st[472 + i] = flat;
+            st[480 + i] = flat;
+            st[488 + i] = flat;
+            st[496 + i] = flat;
+            st[504 + i] = flat;
+        } else {
+            let z1 = (d2 + d6) * 4433;
+            let e2 = z1 - d6 * 15137;
+            let e3 = z1 + d2 * 6270;
+            let e0 = d0 + d4 << 13;
+            let e1 = d0 - d4 << 13;
+            let t10 = e0 + e3;
+            let t13 = e0 - e3;
+            let t11 = e1 + e2;
+            let t12 = e1 - e2;
+            let z5 = (d7 + d3 + d5 + d1) * 9633;
+            let z3 = z5 - (d7 + d3) * 16069;
+            let z4 = z5 - (d5 + d1) * 3196;
+            let y1 = 0 - (d7 + d1) * 7373;
+            let y2 = 0 - (d5 + d3) * 20995;
+            let o0 = d7 * 2446 + y1 + z3;
+            let o1 = d5 * 16819 + y2 + z4;
+            let o2 = d3 * 25172 + y2 + z3;
+            let o3 = d1 * 12299 + y1 + z4;
+            st[448 + i] = t10 + o3 + 1024 >> 11;
+            st[504 + i] = t10 - o3 + 1024 >> 11;
+            st[456 + i] = t11 + o2 + 1024 >> 11;
+            st[496 + i] = t11 - o2 + 1024 >> 11;
+            st[464 + i] = t12 + o1 + 1024 >> 11;
+            st[488 + i] = t12 - o1 + 1024 >> 11;
+            st[472 + i] = t13 + o0 + 1024 >> 11;
+            st[480 + i] = t13 - o0 + 1024 >> 11;
+        }
+        i = i + 1;
+    }
+    i = 0;
+    while i < 8 {
+        let w = 448 + i * 8;
+        let d0 = st[w];
+        let d1 = st[w + 1];
+        let d2 = st[w + 2];
+        let d3 = st[w + 3];
+        let d4 = st[w + 4];
+        let d5 = st[w + 5];
+        let d6 = st[w + 6];
+        let d7 = st[w + 7];
+        let z1 = (d2 + d6) * 4433;
+        let e2 = z1 - d6 * 15137;
+        let e3 = z1 + d2 * 6270;
+        let e0 = d0 + d4 << 13;
+        let e1 = d0 - d4 << 13;
+        let t10 = e0 + e3;
+        let t13 = e0 - e3;
+        let t11 = e1 + e2;
+        let t12 = e1 - e2;
+        let z5 = (d7 + d3 + d5 + d1) * 9633;
+        let z3 = z5 - (d7 + d3) * 16069;
+        let z4 = z5 - (d5 + d1) * 3196;
+        let y1 = 0 - (d7 + d1) * 7373;
+        let y2 = 0 - (d5 + d3) * 20995;
+        let o0 = d7 * 2446 + y1 + z3;
+        let o1 = d5 * 16819 + y2 + z4;
+        let o2 = d3 * 25172 + y2 + z3;
+        let o3 = d1 * 12299 + y1 + z4;
+        let row = at + i * stride;
+        planes[row] = byte_of(sample(t10 + o3 + 131072 >> 18));
+        planes[row + 7] = byte_of(sample(t10 - o3 + 131072 >> 18));
+        planes[row + 1] = byte_of(sample(t11 + o2 + 131072 >> 18));
+        planes[row + 6] = byte_of(sample(t11 - o2 + 131072 >> 18));
+        planes[row + 2] = byte_of(sample(t12 + o1 + 131072 >> 18));
+        planes[row + 5] = byte_of(sample(t12 - o1 + 131072 >> 18));
+        planes[row + 3] = byte_of(sample(t13 + o0 + 131072 >> 18));
+        planes[row + 4] = byte_of(sample(t13 - o0 + 131072 >> 18));
+        i = i + 1;
+    }
+    return 0;
+}
+
+// ---- the scan -----------------------------------------------------------------------------------------------------
+
+// Every block of the scan: into `planes` as samples (`samples`), or into `out` as coefficients.
+fn scan[&p, &s, &l, &o](pic: &p [byte], st: &!s [int], planes: &!l [byte], out: &!o [int], samples: bool) -> [] int {
+    st[20] = st[6];
+    st[21] = 0;
+    st[22] = 0;
+    st[23] = 0;
+    st[24] = 0;
+    let count = st[2];
+    var c = 0;
+    while c < count {
+        st[component(c) + 9] = 0;
+        c = c + 1;
+    }
+    let interval = st[5];
+    var done = 0;
+    var written = 0;
+    var my = 0;
+    while my < st[8] {
+        var mx = 0;
+        while mx < st[7] {
+            if interval > 0 && done > 0 && done % interval == 0 {
+                if st[24] > st[22] {
+                    return data_short();
+                }
+                let found = marker_after(pic, st);
+                if found != 208 + (done / interval - 1) % 8 {
+                    return bad_restart();
+                }
+                c = 0;
+                while c < count {
+                    st[component(c) + 9] = 0;
+                    c = c + 1;
+                }
+            }
+            c = 0;
+            while c < count {
+                let base = component(c);
+                var by = 0;
+                while by < st[base + 2] {
+                    var bx = 0;
+                    while bx < st[base + 1] {
+                        let status = block(pic, st, c);
+                        if status != 0 {
+                            return status;
+                        }
+                        if samples {
+                            let at = st[base + 6] + (my * st[base + 2] + by) * 8 * st[base + 7] + (mx * st[base + 1] + bx) * 8;
+                            inverse(st, 64 + st[base + 3] * 64, planes, at, st[base + 7]);
+                        } else {
+                            var k = 0;
+                            while k < 64 {
+                                out[written + k] = st[384 + k];
+                                k = k + 1;
+                            }
+                            written = written + 64;
+                        }
+                        bx = bx + 1;
+                    }
+                    by = by + 1;
+                }
+                c = c + 1;
+            }
+            done = done + 1;
+            mx = mx + 1;
+        }
+        my = my + 1;
+    }
+    if st[24] > st[22] {
+        return data_short();
+    }
+    if marker_after(pic, st) != 217 {
+        return no_eoi();
+    }
+    return 0;
+}
+
+// The scan's coefficients into `out`, blocks(st) * 64 ints. 0, or a refusal.
+pub fn coefficients[&p, &s, &o](pic: &p [byte], n: int, st: &!s [int], out: &!o [int]) -> [] int {
+    if len(st) < state_size() || st[10] != mark() || st[11] != n || n > len(pic) {
+        return not_open();
+    }
+    if len(out) < blocks(st) * 64 {
+        return no_room();
+    }
+    region r {
+        let none = alloc_slice[r](1, byte_of(0));
+        return scan(pic, st, none, out, false);
+    }
+}
+
+// ---- the picture --------------------------------------------------------------------------------------------------
+
+fn clamp(v: int) -> [] int {
+    if v < 0 {
+        return 0;
+    }
+    if v > 255 {
+        return 255;
+    }
+    return v;
+}
+
+// The colour sample of plane `base` for the picture's pixel (x, y): the plane as it is at 4:4:4, libjpeg's triangle
+// filter where the colour has half the columns (and half the rows), and the nearest sample where the colour is 2
+// samples wide or fewer.
+fn colour[&s, &l](st: &s [int], planes: &l [byte], base: int, x: int, y: int, wide: int, high: int) -> [] int {
+    let from = st[base + 6];
+    let stride = st[base + 7];
+    if st[3] == 1 {
+        return int_of(planes[from + y * stride + x]);
+    }
+    let cx = x >> 1;
+    if st[4] == 1 {
+        let row = from + y * stride;
+        let here = int_of(planes[row + cx]);
+        if wide <= 2 {
+            return here;
+        }
+        if x & 1 == 0 {
+            if cx == 0 {
+                return here;
+            }
+            return here * 3 + int_of(planes[row + cx - 1]) + 1 >> 2;
+        }
+        if cx == wide - 1 {
+            return here;
+        }
+        return here * 3 + int_of(planes[row + cx + 1]) + 2 >> 2;
+    }
+    let cy = y >> 1;
+    let near = from + cy * stride;
+    if wide <= 2 {
+        return int_of(planes[near + cx]);
+    }
+    var other = cy + 1;
+    if y & 1 == 0 {
+        other = cy - 1;
+    }
+    if other < 0 {
+        other = 0;
+    }
+    if other > high - 1 {
+        other = high - 1;
+    }
+    let far = from + other * stride;
+    let sum = int_of(planes[near + cx]) * 3 + int_of(planes[far + cx]);
+    if x & 1 == 0 {
+        if cx == 0 {
+            return sum * 4 + 8 >> 4;
+        }
+        return sum * 3 + int_of(planes[near + cx - 1]) * 3 + int_of(planes[far + cx - 1]) + 8 >> 4;
+    }
+    if cx == wide - 1 {
+        return sum * 4 + 7 >> 4;
+    }
+    return sum * 3 + int_of(planes[near + cx + 1]) * 3 + int_of(planes[far + cx + 1]) + 7 >> 4;
+}
+
+// The planes to the picture: grey as it is, colour through jdcolor.c's tables (16 bits of fraction).
+fn paint[&s, &l, &o](st: &s [int], planes: &l [byte], out: &!o [byte]) -> [] int {
+    let wide = st[0];
+    let high = st[1];
+    var y = 0;
+    if st[2] == 1 {
+        let stride = st[component(0) + 7];
+        while y < high {
+            var x = 0;
+            while x < wide {
+                out[y * wide + x] = planes[y * stride + x];
+                x = x + 1;
+            }
+            y = y + 1;
+        }
+        return 0;
+    }
+    let luma = st[component(0) + 7];
+    let cb_base = component(1);
+    let cr_base = component(2);
+    let colour_wide = (wide + st[3] - 1) / st[3];
+    let colour_high = (high + st[4] - 1) / st[4];
+    var to = 0;
+    while y < high {
+        var x = 0;
+        while x < wide {
+            let lum = int_of(planes[y * luma + x]);
+            let cb = colour(st, planes, cb_base, x, y, colour_wide, colour_high) - 128;
+            let cr = colour(st, planes, cr_base, x, y, colour_wide, colour_high) - 128;
+            out[to] = byte_of(clamp(lum + (91881 * cr + 32768 >> 16)));
+            out[to + 1] = byte_of(clamp(lum + (0 - 22554 * cb + 32768 - 46802 * cr >> 16)));
+            out[to + 2] = byte_of(clamp(lum + (116130 * cb + 32768 >> 16)));
+            to = to + 3;
+            x = x + 1;
+        }
+        y = y + 1;
+    }
+    return 0;
+}
+
+// The picture's pixels into `out`, pixel_bytes(st) bytes, with `planes`, plane_bytes(st) bytes, to work in. 0, or a
+// refusal; `out` then holds nothing to be read.
+pub fn pixels[&p, &s, &l, &o](pic: &p [byte], n: int, st: &!s [int], planes: &!l [byte], out: &!o [byte]) -> [] int {
+    if len(st) < state_size() || st[10] != mark() || st[11] != n || n > len(pic) {
+        return not_open();
+    }
+    if len(planes) < plane_bytes(st) || len(out) < pixel_bytes(st) {
+        return no_room();
+    }
+    var status = 0;
+    region r {
+        let none = alloc_slice[r](1, 0);
+        status = scan(pic, st, planes, none, true);
+    }
+    if status != 0 {
+        return status;
+    }
+    return paint(st, planes, out);
+}

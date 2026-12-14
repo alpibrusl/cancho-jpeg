@@ -1,0 +1,21 @@
+edition 12;
+
+import jpeg;
+
+// The decoder as a kernel would call it: no standard library, nothing lent, memory the caller made. CI checks this
+// for `--target aarch64-none-elf`, which is how cancho-os is built; nothing runs it.
+fn main(world: World) -> [] int {
+    release(world);
+    var status = 0;
+    region r {
+        let pic = alloc_slice[r](4096, byte_of(0));
+        let st = alloc_slice[r](jpeg.state_size(), 0);
+        let planes = alloc_slice[r](8192, byte_of(0));
+        let out = alloc_slice[r](8192, byte_of(0));
+        status = jpeg.open(pic, 4096, st);
+        if status == 0 {
+            status = jpeg.pixels(pic, 4096, st, planes, out);
+        }
+    }
+    return status;
+}
